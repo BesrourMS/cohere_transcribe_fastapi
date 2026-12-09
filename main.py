@@ -7,6 +7,7 @@ from typing import Literal
 
 import torch
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.concurrency import run_in_threadpool
 from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
 
@@ -18,15 +19,17 @@ MODEL_ID = os.getenv(
     "CohereLabs/cohere-transcribe-2.0-nano"
 )
 
+# CPU by default
 DEVICE = os.getenv("DEVICE", "cpu").lower()
 
-MAX_UPLOAD_SIZE = 100 * 1024 * 1024  # 100 MB
+MAX_UPLOAD_SIZE = 100 * 1024 * 1024
 
 ALLOWED_EXTENSIONS = {
     ".wav", ".mp3", ".m4a", ".flac",
     ".ogg", ".opus", ".webm", ".mp4"
 }
 
+# Global references, initialized only during startup
 processor = None
 model = None
 
@@ -37,21 +40,24 @@ async def lifespan(app: FastAPI):
 
     logger.info("Loading model: %s", MODEL_ID)
 
-    if DEVICE == "cuda" and not torch.cuda.is_available():
-        raise RuntimeError("CUDA is not available.")
-
     if DEVICE not in ("cpu", "cuda"):
         raise RuntimeError("DEVICE must be cpu or cuda.")
 
+    if DEVICE == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA is not available.")
+
     dtype = torch.float16 if DEVICE == "cuda" else torch.float32
 
-    processor = AutoProcessor.from_pretrained(MODEL_ID)
+    processor = AutoProcessor.from_pretrained(
+        MODEL_ID,
+        local_files_only=True,
+    )
 
     model = AutoModelForSpeechSeq2Seq.from_pretrained(
         MODEL_ID,
-        torch_dtype=dtype,
-        device_map=DEVICE,
-    )
+        dtype=dtype,
+        local_files_only=True,
+    ).to(DEVICE)
 
     model.eval()
 
@@ -60,8 +66,12 @@ async def lifespan(app: FastAPI):
     yield
 
     logger.info("Shutting down model")
+
     del model
     del processor
+
+    model = None
+    processor = None
 
 
 app = FastAPI(
@@ -71,6 +81,7 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 @app.get("/")
 def root():
@@ -106,7 +117,6 @@ def run_transcription(
         transcript_mode=transcript_mode,
     )
 
-    # Move tensors without changing integer tensor dtypes.
     inputs = {
         key: value.to(model.device) if isinstance(value, torch.Tensor) else value
         for key, value in inputs.items()
@@ -224,3 +234,15 @@ async def transcribe(
 
         if temp_path and os.path.exists(temp_path):
             os.remove(temp_path)
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run(
+        app,
+        host="127.0.0.1",
+        port=5012,
+        reload=False,
+        log_level="info",
+    )
